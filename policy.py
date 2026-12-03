@@ -20,6 +20,8 @@ POLICY = {
     },
     "deal_amount_threshold": 50_000,
     "approval_stages": {"closed_won", "closed_lost"},
+    # A deal moved more than this many times in one request needs a human.
+    "max_auto_stage_moves_per_deal": 1,
     # After this many automatic writes in one request, the rest need a human.
     "max_auto_writes_per_run": 3,
 }
@@ -39,6 +41,10 @@ def evaluate(action: str, p: dict, crm: CRM, ctx: "RunContext") -> list[str]:
             reasons.append(f"Closing a deal ({p['new_stage']}) needs sign-off.")
         if deal and deal["amount"] > threshold:
             reasons.append(f"Deal value ${deal['amount']:,.0f} is above the ${threshold:,} auto-approve limit.")
+        # Stops an agent "walking" a deal through several stages in one request to get around
+        # the no-skipping rule: only the first stage change per deal per request can be automatic.
+        if ctx.deal_moves.get(p["deal_id"], 0) >= POLICY["max_auto_stage_moves_per_deal"]:
+            reasons.append(f"Deal #{p['deal_id']} was already moved once in this request.")
     if action == "update_contact" and p["changes"].get("do_not_contact") == 0:
         reasons.append("Re-enabling outreach to an opted-out contact.")
 
