@@ -56,6 +56,12 @@ GEMINI_FALLBACKS = [
 ]
 
 
+# Models that just failed, with the time until which they are tried last. Shared across runs in this
+# server process, so the next request doesn't waste a minute on a model that was busy a moment ago.
+COOLDOWN_SECONDS = 300
+_cooldown_until: dict[str, float] = {}
+
+
 def _classify(e) -> str:
     """Sort a Gemini API error into: busy / rate limited / model unavailable / fatal."""
     msg = str(getattr(e, "message", "") or e).lower()
@@ -122,6 +128,7 @@ class GeminiLLM:
                         raise
                     failures.append(f"{model}: {e.code} {reason}")
                     if reason == "model unavailable" or attempt == self.RETRIES_PER_MODEL:
+                        _cooldown_until[model] = time.time() + COOLDOWN_SECONDS
                         self._say(f"{model} {reason} ({e.code}), trying next model")
                         break
                     wait = self.RETRY_WAIT[reason]
@@ -130,8 +137,10 @@ class GeminiLLM:
         raise RuntimeError("All Gemini models failed. " + "; ".join(failures))
 
     def _candidates(self) -> list[str]:
-        rest = [m for m in self.fallbacks if m != self.model]
-        return [self.model, *rest]
+        """Current model first, then backups; any model that failed recently moves to the end."""
+        ordered = list(dict.fromkeys([self.model, *self.fallbacks]))
+        now = time.time()
+        return sorted(ordered, key=lambda m: _cooldown_until.get(m, 0) > now)  # stable: keeps order within groups
 
     def _say(self, msg: str) -> None:
         if self.on_wait:

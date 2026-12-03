@@ -76,6 +76,25 @@ class FakeModels:
                     assert "result" in p.function_response.response
 
 
+@pytest.fixture(autouse=True)
+def _clear_cooldown():
+    llm._cooldown_until.clear()
+    yield
+    llm._cooldown_until.clear()
+
+
+def test_busy_model_is_skipped_on_next_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    crm = CRM(tmp_path / "t.db")
+    sc = SCENARIOS[0]
+    run_request(fake_llm(crm, sc["script"], busy_models={"fake-model"})[0], crm, sc["request"])
+    crm.reset()
+    # Second run: the main model is healthy again, but it failed moments ago, so the backup goes first.
+    gem, models = fake_llm(crm, sc["script"])
+    run_request(gem, crm, sc["request"])
+    assert models.models_used[0] == "backup-a"
+
+
 def fake_llm(crm, script, **kw):
     client = type("C", (), {})()
     client.models = FakeModels(crm, script, **kw)
