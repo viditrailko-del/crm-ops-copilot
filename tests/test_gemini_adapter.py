@@ -29,16 +29,21 @@ SIG = b"fake-thought-signature"
 
 
 class FakeModels:
-    def __init__(self, crm, script, fail_first_with=None):
+    def __init__(self, crm, script, fail_first_with=None, busy_models=()):
         self.crm = crm
         self.script = {k: list(v) for k, v in script.items()}
         self.fail_first_with = fail_first_with
+        self.busy_models = set(busy_models)
         self.calls = []
+        self.models_used = []
 
     def generate_content(self, *, model, contents, config):
         if self.fail_first_with:
             err, self.fail_first_with = self.fail_first_with, None
             raise err
+        if model in self.busy_models:
+            raise errors.ServerError(503, {"error": {"message": "The model is overloaded.", "status": "UNAVAILABLE"}})
+        self.models_used.append(model)
         agent = next(a for k, a in AGENT_BY_PROMPT.items() if k in config.system_instruction)
         self.calls.append((agent, contents, config))
         self._check_history(contents)
@@ -74,7 +79,28 @@ class FakeModels:
 def fake_llm(crm, script, **kw):
     client = type("C", (), {})()
     client.models = FakeModels(crm, script, **kw)
-    return GeminiLLM(client=client, model="fake-model"), client.models
+    return GeminiLLM(client=client, model="fake-model", fallbacks=["backup-a", "backup-b"]), client.models
+
+
+def test_gemini_switches_to_backup_when_busy(tmp_path, monkeypatch):
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    crm = CRM(tmp_path / "t.db")
+    sc = SCENARIOS[0]
+    msgs = []
+    gem, models = fake_llm(crm, sc["script"], busy_models={"fake-model", "backup-a"})
+    gem.on_wait = msgs.append
+    ctx, _ = run_request(gem, crm, sc["request"])
+    assert ctx.stats == sc["expect"]
+    assert set(models.models_used) == {"backup-b"}  # sticks to the working backup for the whole run
+    assert any("Switched to backup model backup-b" in m for m in msgs)
+
+
+def test_gemini_all_models_busy_gives_clear_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    crm = CRM(tmp_path / "t.db")
+    gem, _ = fake_llm(crm, SCENARIOS[0]["script"], busy_models={"fake-model", "backup-a", "backup-b"})
+    with pytest.raises(RuntimeError, match="All Gemini models failed"):
+        run_request(gem, crm, SCENARIOS[0]["request"])
 
 
 @pytest.mark.parametrize("sc", SCENARIOS, ids=[s["id"] for s in SCENARIOS])
