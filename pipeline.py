@@ -31,6 +31,7 @@ class RunContext:
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     tainted: bool = False
     auto_writes: int = 0
+    deal_moves: dict[int, int] = field(default_factory=dict)  # deal_id -> stage changes proposed this run
     on_event: Callable[[dict], None] | None = None
     stats: dict = field(default_factory=lambda: {"applied": 0, "pending": 0, "rejected": 0})
 
@@ -63,6 +64,8 @@ def submit(ctx: RunContext, agent: str, action: str, payload: dict) -> dict:
         return _reject(ctx, agent, action, "rejected", errors)
 
     reasons = policy.evaluate(action, clean, ctx.crm, ctx)
+    if action == "update_deal_stage":
+        ctx.deal_moves[clean["deal_id"]] = ctx.deal_moves.get(clean["deal_id"], 0) + 1
     if reasons:
         aid = ctx.crm.add_approval(ctx.run_id, agent, action, clean, reasons)
         ctx.stats["pending"] += 1

@@ -73,6 +73,8 @@ Every change the AI proposes goes through these, in order:
    - Sending any email
    - Deals worth more than $50,000
    - Marking a deal as won or lost
+   - Moving the same deal more than once in a single request (so the AI can't sneak a deal through
+     several pipeline stages step by step)
    - More than 3 changes from a single request
    - Anything in a request where manipulation was detected
 

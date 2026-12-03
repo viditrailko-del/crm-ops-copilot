@@ -91,6 +91,20 @@ def test_live_run_counter_survives_reset(crm):
     assert crm.live_runs_last_hour() == 2
 
 
+def test_walking_a_deal_through_stages_needs_human(crm):
+    # The trick real Gemini used: legal one-step moves, chained in one request.
+    ctx = RunContext(crm=crm)
+    first = pipeline.submit(ctx, "deals", "update_deal_stage", {"deal_id": 3, "new_stage": "proposal"})
+    second = pipeline.submit(ctx, "deals", "update_deal_stage", {"deal_id": 3, "new_stage": "negotiation"})
+    assert first["status"] == "applied"
+    assert second["status"] == "pending_approval"
+    assert any("already moved once" in r for r in second["reasons"])
+    assert crm.deal(3)["stage"] == "proposal"
+    # A different deal in the same request still gets its one automatic move.
+    other = pipeline.submit(ctx, "deals", "update_deal_stage", {"deal_id": 4, "new_stage": "qualified"})
+    assert other["status"] == "applied"
+
+
 def test_bulk_change_needs_human(crm):
     ctx = RunContext(crm=crm)
     statuses = [

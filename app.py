@@ -75,6 +75,7 @@ with st.sidebar:
         "\n".join(f"- {why}" for why in POLICY["always_approve"].values())
         + f"\n- Deals over **${POLICY['deal_amount_threshold']:,}**"
         + "\n- Closing a deal (won / lost)"
+        + "\n- Moving the same deal more than once in one request"
         + f"\n- More than **{POLICY['max_auto_writes_per_run']}** changes in one request"
         + "\n- Any run where prompt injection was detected"
     )
