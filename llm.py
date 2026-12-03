@@ -1,0 +1,225 @@
+"""LLM backends.
+
+GeminiLLM - real Google Gemini via the google-genai SDK (function calling).
+LiveLLM   - real Claude via the Anthropic Messages API (tool use).
+MockLLM   - replays a scripted scenario, so the demo runs offline with no API key.
+            The orchestration, checks, policy and approvals are the same real code
+            in every mode; only the "brain" is swapped.
+
+The agent loop speaks one message format (Anthropic-style content blocks).
+GeminiLLM translates to and from Gemini's format at the edge.
+"""
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import time
+from types import SimpleNamespace
+from typing import Any, Callable
+
+MODEL = os.environ.get("CRM_DEMO_MODEL", "claude-opus-5-5")
+
+
+class LiveLLM:
+    name = "claude"
+
+    def __init__(self):
+        import anthropic
+
+        self.client = anthropic.Anthropic()  # ANTHROPIC_API_KEY or `ant auth login` profile
+
+    def create(self, *, agent: str, system: str, tools: list[dict], messages: list, effort: str):
+        return self.client.beta.messages.create(
+            model=MODEL,
+            max_tokens=16000,
+            system=system,
+            tools=tools,
+            messages=messages,
+            output_config={"effort": effort},
+            # If a safety classifier declines, the API retries on a fallback model in the same call.
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+        )
+
+
+def live_available() -> bool:
+    return bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
+
+
+# -------------------------------------------------------------------- gemini
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+
+
+def gemini_available() -> bool:
+    return bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
+
+
+class GeminiLLM:
+    """Adapter: Anthropic-style messages in, Anthropic-style response out, Gemini in between."""
+
+    name = "gemini"
+    MAX_RETRIES = 5
+
+    def __init__(self, client=None, model: str = GEMINI_MODEL, on_wait: Callable[[str], None] | None = None):
+        from google import genai
+
+        self.client = client or genai.Client()  # reads GEMINI_API_KEY / GOOGLE_API_KEY
+        self.model = model
+        self.on_wait = on_wait
+        self._names: dict[str, str] = {}  # our tool_use id -> function name
+        self._gem_ids: dict[str, str | None] = {}  # our tool_use id -> Gemini's own call id
+
+    def create(self, *, agent: str, system: str, tools: list[dict], messages: list, effort: str):
+        from google.genai import errors, types
+
+        config = types.GenerateContentConfig(
+            system_instruction=system,
+            tools=[types.Tool(function_declarations=[
+                types.FunctionDeclaration(name=t["name"], description=t["description"],
+                                          parameters_json_schema=t["input_schema"])
+                for t in tools
+            ])],
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+            thinking_config=types.ThinkingConfig(
+                thinking_level=types.ThinkingLevel.LOW if effort == "low" else types.ThinkingLevel.MEDIUM
+            ),
+        )
+        contents = self._to_contents(messages)
+        delay = 10
+        for attempt in range(self.MAX_RETRIES + 1):
+            try:
+                resp = self.client.models.generate_content(model=self.model, contents=contents, config=config)
+                break
+            except (errors.ClientError, errors.ServerError) as e:
+                retryable = e.code == 429 or e.code >= 500
+                if not retryable or attempt == self.MAX_RETRIES:
+                    raise
+                if self.on_wait:
+                    self.on_wait(f"Gemini {e.code} ({'rate limit' if e.code == 429 else 'server busy'}), retrying in {delay}s")
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+        return self._from_response(resp)
+
+    # Anthropic-style history -> Gemini contents
+    def _to_contents(self, messages: list):
+        from google.genai import types
+
+        contents = []
+        for m in messages:
+            c = m["content"]
+            if m["role"] == "assistant":
+                raw = getattr(c[0], "gemini_content", None) if c else None
+                # Replay the model's own Content object untouched: it carries thought signatures.
+                contents.append(raw or types.Content(role="model", parts=[types.Part.from_text(text="(no output)")]))
+            elif isinstance(c, str):
+                contents.append(types.Content(role="user", parts=[types.Part.from_text(text=c)]))
+            else:
+                parts = [
+                    types.Part.from_function_response(
+                        name=self._names.get(b["tool_use_id"], "unknown"),
+                        response={"result": b["content"]},
+                        id=self._gem_ids.get(b["tool_use_id"]),
+                    )
+                    for b in c if b.get("type") == "tool_result"
+                ]
+                contents.append(types.Content(role="user", parts=parts))
+        return contents
+
+    # Gemini response -> Anthropic-style blocks
+    def _from_response(self, resp):
+        cand = resp.candidates[0] if resp.candidates else None
+        finish = str(getattr(cand, "finish_reason", "") or "") if cand else "NO_CANDIDATES"
+        if not cand or not cand.content or not cand.content.parts:
+            refused = any(k in finish for k in ("SAFETY", "BLOCK", "PROHIBITED", "NO_CANDIDATES"))
+            text = "(model returned no content)"
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text=text, gemini_content=None)],
+                                   stop_reason="refusal" if refused else "end_turn")
+        blocks = []
+        for part in cand.content.parts:
+            if part.function_call:
+                our_id = f"gem_{next(_ids)}"
+                self._names[our_id] = part.function_call.name
+                self._gem_ids[our_id] = part.function_call.id
+                blocks.append(SimpleNamespace(type="tool_use", id=our_id, name=part.function_call.name,
+                                              input=dict(part.function_call.args or {})))
+            elif part.text and not part.thought:
+                blocks.append(SimpleNamespace(type="text", text=part.text))
+        if not blocks:
+            blocks.append(SimpleNamespace(type="text", text=""))
+        blocks[0].gemini_content = cand.content
+        stop = "tool_use" if any(b.type == "tool_use" for b in blocks) else "end_turn"
+        return SimpleNamespace(content=blocks, stop_reason=stop)
+
+
+# --------------------------------------------------------------------- mock
+SUMMARY = "<<summary>>"
+_ids = itertools.count(1)
+
+Call = tuple[str, Any]  # (tool_name, input dict or callable(crm) -> dict)
+Turn = list[Call] | Callable[[Any], list[Call]] | str
+
+
+class MockLLM:
+    """Each agent gets a list of turns. A turn is a list of tool calls, or SUMMARY / a text reply."""
+
+    name = "mock"
+
+    def __init__(self, crm, script: dict[str, list[Turn]], delay: float = 0.0):
+        self.crm = crm
+        self.script = {k: list(v) for k, v in script.items()}
+        self.delay = delay
+
+    def create(self, *, agent: str, system: str, tools: list[dict], messages: list, effort: str):
+        if self.delay:
+            time.sleep(self.delay)
+        turns = self.script.get(agent, [])
+        turn: Turn = turns.pop(0) if turns else SUMMARY
+        if callable(turn):
+            turn = turn(self.crm)
+        if isinstance(turn, str):
+            text = summarize_transcript(messages) if turn == SUMMARY else turn
+            return SimpleNamespace(content=[SimpleNamespace(type="text", text=text)], stop_reason="end_turn")
+        blocks = []
+        for name, inp in turn:
+            if callable(inp):
+                inp = inp(self.crm)
+            inp = {k: (v(self.crm) if callable(v) else v) for k, v in inp.items()}
+            blocks.append(SimpleNamespace(type="tool_use", id=f"mock_{next(_ids)}", name=name, input=inp))
+        return SimpleNamespace(content=blocks, stop_reason="tool_use")
+
+
+def summarize_transcript(messages: list) -> str:
+    """Build an honest final report from the actual tool results (used by the mock)."""
+    calls: dict[str, tuple[str, dict]] = {}
+    lines: list[str] = []
+    injection = False
+    for m in messages:
+        content = m["content"] if isinstance(m["content"], list) else []
+        for b in content:
+            if getattr(b, "type", None) == "tool_use":
+                calls[b.id] = (b.name, b.input)
+            elif isinstance(b, dict) and b.get("type") == "tool_result":
+                name, inp = calls.get(b["tool_use_id"], ("?", {}))
+                out = b["content"]
+                if "security_warning" in out:
+                    injection = True
+                if name.startswith("delegate_to_"):
+                    agent = name.removeprefix("delegate_to_").removesuffix("_agent")
+                    lines.append(f"**{agent.title()} agent:**\n{out}")
+                    continue
+                try:
+                    res = json.loads(out)
+                except json.JSONDecodeError:
+                    continue  # read tool
+                if not isinstance(res, dict) or "status" not in res:
+                    continue
+                if res["status"] == "applied":
+                    lines.append(f"- {name}: applied {res.get('result', '')}")
+                elif res["status"] == "pending_approval":
+                    lines.append(f"- {name}: waiting for human approval (#{res['approval_id']})")
+                else:
+                    lines.append(f"- {name}: {res['status']} - {'; '.join(res.get('errors', []))}")
+    if injection:
+        lines.append("- Security: CRM data contained instruction-like text (suspected prompt injection). Treated as data and flagged.")
+    return "\n".join(lines) or "Nothing to do."
