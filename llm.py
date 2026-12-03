@@ -49,6 +49,23 @@ def live_available() -> bool:
 
 # -------------------------------------------------------------------- gemini
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
+# Backups tried in order when the main model is busy, rate-limited or not available to this key.
+GEMINI_FALLBACKS = [
+    m.strip() for m in os.environ.get("GEMINI_FALLBACK_MODELS", "gemini-3.6-flash,gemini-3.5-flash-lite").split(",")
+    if m.strip()
+]
+
+
+def _classify(e) -> str:
+    """Sort a Gemini API error into: busy / rate limited / model unavailable / fatal."""
+    msg = str(getattr(e, "message", "") or e).lower()
+    if e.code == 429:
+        return "rate limited"
+    if e.code >= 500:
+        return "busy"
+    if e.code in (403, 404) or (e.code == 400 and any(w in msg for w in ("model", "thinking", "not supported"))):
+        return "model unavailable"
+    return "fatal"  # e.g. invalid API key: retrying or switching models won't help
 
 
 def gemini_available() -> bool:
@@ -59,13 +76,16 @@ class GeminiLLM:
     """Adapter: Anthropic-style messages in, Anthropic-style response out, Gemini in between."""
 
     name = "gemini"
-    MAX_RETRIES = 5
+    RETRIES_PER_MODEL = 2
+    RETRY_WAIT = {"busy": 4, "rate limited": 12}  # seconds; short so a demo never hangs for minutes
 
-    def __init__(self, client=None, model: str = GEMINI_MODEL, on_wait: Callable[[str], None] | None = None):
+    def __init__(self, client=None, model: str = GEMINI_MODEL, on_wait: Callable[[str], None] | None = None,
+                 fallbacks: list[str] | None = None):
         from google import genai
 
         self.client = client or genai.Client()  # reads GEMINI_API_KEY / GOOGLE_API_KEY
         self.model = model
+        self.fallbacks = GEMINI_FALLBACKS if fallbacks is None else fallbacks
         self.on_wait = on_wait
         self._names: dict[str, str] = {}  # our tool_use id -> function name
         self._gem_ids: dict[str, str | None] = {}  # our tool_use id -> Gemini's own call id
@@ -86,20 +106,36 @@ class GeminiLLM:
             ),
         )
         contents = self._to_contents(messages)
-        delay = 10
-        for attempt in range(self.MAX_RETRIES + 1):
-            try:
-                resp = self.client.models.generate_content(model=self.model, contents=contents, config=config)
-                break
-            except (errors.ClientError, errors.ServerError) as e:
-                retryable = e.code == 429 or e.code >= 500
-                if not retryable or attempt == self.MAX_RETRIES:
-                    raise
-                if self.on_wait:
-                    self.on_wait(f"Gemini {e.code} ({'rate limit' if e.code == 429 else 'server busy'}), retrying in {delay}s")
-                time.sleep(delay)
-                delay = min(delay * 2, 60)
-        return self._from_response(resp)
+        failures: list[str] = []
+        # Try the current model, then each backup. Once a backup works, the rest of the run sticks to it.
+        for model in self._candidates():
+            for attempt in range(self.RETRIES_PER_MODEL + 1):
+                try:
+                    resp = self.client.models.generate_content(model=model, contents=contents, config=config)
+                    if model != self.model:
+                        self._say(f"Switched to backup model {model}")
+                        self.model = model
+                    return self._from_response(resp)
+                except (errors.ClientError, errors.ServerError) as e:
+                    reason = _classify(e)
+                    if reason == "fatal":
+                        raise
+                    failures.append(f"{model}: {e.code} {reason}")
+                    if reason == "model unavailable" or attempt == self.RETRIES_PER_MODEL:
+                        self._say(f"{model} {reason} ({e.code}), trying next model")
+                        break
+                    wait = self.RETRY_WAIT[reason]
+                    self._say(f"{model} {reason} ({e.code}), retrying in {wait}s")
+                    time.sleep(wait)
+        raise RuntimeError("All Gemini models failed. " + "; ".join(failures))
+
+    def _candidates(self) -> list[str]:
+        rest = [m for m in self.fallbacks if m != self.model]
+        return [self.model, *rest]
+
+    def _say(self, msg: str) -> None:
+        if self.on_wait:
+            self.on_wait(msg)
 
     # Anthropic-style history -> Gemini contents
     def _to_contents(self, messages: list):
