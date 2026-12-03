@@ -148,6 +148,28 @@ def test_gemini_retries_on_rate_limit(tmp_path, monkeypatch):
     assert waits and "429" in waits[0]
 
 
+def test_rate_limited_model_is_skipped_without_waiting(tmp_path, monkeypatch):
+    slept = []
+    monkeypatch.setattr(llm.time, "sleep", slept.append)
+    crm = CRM(tmp_path / "t.db")
+    sc = SCENARIOS[0]
+    gem, models = fake_llm(crm, sc["script"], fail_first_with=errors.ClientError(429, {"error": {"message": "quota"}}))
+    ctx, _ = run_request(gem, crm, sc["request"])
+    assert ctx.stats == sc["expect"]
+    assert slept == []  # no 12-second waits: straight to the backup model
+    assert models.models_used[0] == "backup-a"
+
+
+def test_friendly_error_messages():
+    busy = llm.BUSY_MESSAGE
+    assert llm.friendly_error(RuntimeError("All Gemini models failed. fake: 429 rate limited")) == busy
+    assert llm.friendly_error(errors.ClientError(429, {"error": {"message": "quota"}})) == busy
+    assert llm.friendly_error(errors.ServerError(503, {"error": {"message": "overloaded"}})) == busy
+    assert "key" in llm.friendly_error(errors.ClientError(400, {"error": {"message": "API key not valid"}}))
+    assert "network" in llm.friendly_error(ConnectionError("getaddrinfo failed"))
+    assert "Mock" in llm.friendly_error(ValueError("something odd"))
+
+
 def test_gemini_bad_key_is_not_retried(tmp_path):
     crm = CRM(tmp_path / "t.db")
     gem, _ = fake_llm(crm, SCENARIOS[0]["script"], fail_first_with=errors.ClientError(400, {"error": {"message": "API key not valid"}}))

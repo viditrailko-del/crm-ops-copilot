@@ -9,7 +9,8 @@ import streamlit as st
 
 import pipeline
 from crm import CRM
-from llm import GEMINI_MODEL, MODEL, GeminiLLM, LiveLLM, MockLLM, gemini_available, live_available
+from llm import (GEMINI_MODEL, MODEL, GeminiLLM, LiveLLM, MockLLM, friendly_error, gemini_available,
+                 live_available)
 from orchestrator import run_request
 from policy import POLICY
 from scenarios import SCENARIOS
@@ -46,23 +47,23 @@ crm = CRM()
 with st.sidebar:
     st.header("⚙️ Settings")
     BRAINS = {
+        "Mock (instant, always works)": ("mock", True, None),
         f"Gemini ({GEMINI_MODEL})": ("gemini", gemini_available(), "GEMINI_API_KEY"),
         f"Claude ({MODEL})": ("claude", live_available(), "ANTHROPIC_API_KEY"),
-        "Mock (offline, scripted)": ("mock", True, None),
     }
-    labels = list(BRAINS)
     mode = st.radio(
-        "Brain",
-        labels,
-        index=0 if gemini_available() else 2,
-        help="Gemini and Claude are real AI. Mock replays a scripted model so the demo always works offline. "
-             "Orchestration, checks, policy and approvals are the same real code in every mode.",
+        "AI for the demo scenarios",
+        list(BRAINS),
+        index=0,
+        help="Mock replays a scripted model: instant and reliable, ideal for the 6 built-in scenarios. "
+             "Gemini and Claude are real AI (slower, and free tiers can be busy). Custom requests always use "
+             "real AI. Orchestration, checks, approvals and the audit log are the same real code in every mode.",
     )
-    brain, brain_ok, key_name = BRAINS[mode]
-    live = brain != "mock"
-    live_ok = brain_ok
-    if live and not brain_ok:
+    scenario_brain, scenario_brain_ok, key_name = BRAINS[mode]
+    if scenario_brain != "mock" and not scenario_brain_ok:
         st.warning(f"Set {key_name} in the environment before starting Streamlit to use this mode.")
+    # Custom requests can't be scripted, so they always go to a real AI: Gemini first, else Claude.
+    custom_brain = "gemini" if gemini_available() else ("claude" if live_available() else None)
     reset_before = st.checkbox("Reset CRM before each run", value=True)
     if st.button("Reset CRM now", use_container_width=True):
         crm.reset()
@@ -95,16 +96,24 @@ st.divider()
 
 # ---------------------------------------------------------------------- run
 if nav == PAGES[0]:
-    options = [s["title"] for s in SCENARIOS] + ["✏️ Custom request (Gemini / Claude)"]
+    options = [s["title"] for s in SCENARIOS] + ["✏️ Custom request (real AI)"]
     choice = st.selectbox("Demo scenario", options)
     sc = next((s for s in SCENARIOS if s["title"] == choice), None)
     if sc:
         st.info(f"**What this shows:** {sc['shows']}")
     request = st.text_area("Request", value=sc["request"] if sc else "", height=140, key=f"req_{choice}")
 
-    can_run = bool(request.strip()) and (live_ok if live else sc is not None)
-    if not live and sc is None:
-        st.caption("Custom requests need a real AI mode (Gemini or Claude). Mock only knows the scripted scenarios.")
+    if sc:
+        brain, brain_ok = scenario_brain, scenario_brain_ok
+    else:
+        brain, brain_ok = custom_brain, custom_brain is not None
+        if custom_brain:
+            st.caption(f"Custom requests are handled by real AI ({custom_brain.title()}). "
+                       "Free tiers can be busy; if so, try again in a minute.")
+        else:
+            st.caption("Custom requests need a real AI key (GEMINI_API_KEY). The 6 scenarios work in Mock mode.")
+    live = brain not in ("mock", None)
+    can_run = bool(request.strip()) and brain_ok
     if live:
         used = crm.live_runs_last_hour()
         if used >= MAX_LIVE_RUNS_PER_HOUR:
@@ -127,13 +136,22 @@ if nav == PAGES[0]:
                 llm = LiveLLM()
             else:
                 llm = MockLLM(crm, sc["script"], delay=0.35)
+            failure = None
             try:
                 ctx, summary = run_request(llm, crm, request, on_event=lambda e: status.write(fmt_event(e)))
-            except Exception as e:  # API key, quota, network... show it instead of crashing the demo
-                status.update(label="Failed", state="error")
-                st.error(f"{brain.title()} call failed: {type(e).__name__}: {e}")
-                st.stop()
-            status.update(label="Done", state="complete", expanded=False)
+            except Exception as e:  # rate limit, busy model, bad key, network: explain it in plain words
+                failure = e
+                status.update(label="The AI provider didn't respond", state="error", expanded=False)
+            else:
+                status.update(label="Done", state="complete", expanded=False)
+        if failure is not None:  # shown outside the collapsed status box so it can't be missed
+            st.warning(f"⏳ {friendly_error(failure)}")
+            if sc:
+                st.caption("Tip: choose **Mock** under *AI for the demo scenarios* in the sidebar: "
+                           "same orchestration and safety checks, instant results.")
+            with st.expander("Technical details"):
+                st.code(f"{type(failure).__name__}: {failure}", language=None)
+            st.stop()
         st.session_state["last"] = {"run_id": ctx.run_id, "summary": summary, "stats": ctx.stats, "tainted": ctx.tainted}
         st.rerun()
 

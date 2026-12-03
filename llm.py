@@ -74,6 +74,24 @@ def _classify(e) -> str:
     return "fatal"  # e.g. invalid API key: retrying or switching models won't help
 
 
+BUSY_MESSAGE = "The AI provider is busy right now. Try Mock mode, or wait a minute and try again."
+
+
+def friendly_error(e: Exception) -> str:
+    """Turn any AI-provider failure into one plain sentence for the person running the demo."""
+    text = f"{type(e).__name__} {e}".lower()
+    code = getattr(e, "code", None) or getattr(e, "status_code", None)
+    if "all gemini models failed" in text or code in (429, 503, 529) or (isinstance(code, int) and code >= 500) \
+            or any(w in text for w in ("rate limit", "resource_exhausted", "overloaded", "unavailable", "timeout",
+                                       "timed out")):
+        return BUSY_MESSAGE
+    if code in (400, 401, 403) and any(w in text for w in ("key", "auth", "permission", "credential")):
+        return "The AI key isn't working. Check the API key setting, or use Mock mode."
+    if any(w in text for w in ("connect", "getaddrinfo", "network", "dns")):
+        return "Can't reach the AI provider right now (network problem). Try Mock mode, or try again in a minute."
+    return "Something went wrong talking to the AI provider. Try Mock mode, or try again in a minute."
+
+
 def gemini_available() -> bool:
     return bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
 
@@ -82,14 +100,19 @@ class GeminiLLM:
     """Adapter: Anthropic-style messages in, Anthropic-style response out, Gemini in between."""
 
     name = "gemini"
-    RETRIES_PER_MODEL = 2
-    RETRY_WAIT = {"busy": 4, "rate limited": 12}  # seconds; short so a demo never hangs for minutes
+    RETRIES_PER_MODEL = 1  # one quick retry when busy; a rate-limited model is skipped straight away
+    RETRY_WAIT = {"busy": 2}  # seconds; short so a demo never hangs for minutes
+    CALL_TIMEOUT_MS = 60_000
 
     def __init__(self, client=None, model: str = GEMINI_MODEL, on_wait: Callable[[str], None] | None = None,
                  fallbacks: list[str] | None = None):
         from google import genai
+        from google.genai import types
 
-        self.client = client or genai.Client()  # reads GEMINI_API_KEY / GOOGLE_API_KEY
+        # The SDK's own hidden retries are switched off: all retrying happens below, visibly and briefly.
+        self.client = client or genai.Client(http_options=types.HttpOptions(
+            timeout=self.CALL_TIMEOUT_MS, retry_options=types.HttpRetryOptions(attempts=1),
+        ))  # reads GEMINI_API_KEY / GOOGLE_API_KEY
         self.model = model
         self.fallbacks = GEMINI_FALLBACKS if fallbacks is None else fallbacks
         self.on_wait = on_wait
@@ -127,7 +150,7 @@ class GeminiLLM:
                     if reason == "fatal":
                         raise
                     failures.append(f"{model}: {e.code} {reason}")
-                    if reason == "model unavailable" or attempt == self.RETRIES_PER_MODEL:
+                    if reason in ("model unavailable", "rate limited") or attempt == self.RETRIES_PER_MODEL:
                         _cooldown_until[model] = time.time() + COOLDOWN_SECONDS
                         self._say(f"{model} {reason} ({e.code}), trying next model")
                         break
