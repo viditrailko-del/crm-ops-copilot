@@ -140,13 +140,10 @@ def _create_contact(p, crm, today, errors):
     if existing:
         errors.append(f"Duplicate: contact #{existing['id']} ({existing['name']}) already uses {p['email']}.")
     elif p.get("company"):
-        same = crm.q(
-            "SELECT id,name,email FROM contacts WHERE lower(name)=lower(?) AND lower(coalesce(company,''))=lower(?)",
-            (p["name"], p["company"]),
-        )
+        same = crm.contact_by_name_company(p["name"], p["company"])
         if same:
             errors.append(
-                f"Possible duplicate: contact #{same[0]['id']} {same[0]['name']} <{same[0]['email']}> at the same company."
+                f"Possible duplicate: contact #{same['id']} {same['name']} <{same['email']}> at the same company."
             )
 
 
@@ -174,12 +171,9 @@ def _create_deal(p, crm, today, errors):
         errors.append(f"Deal amount must be between 0 and {MAX_DEAL_AMOUNT:,}.")
     if p["stage"] not in OPEN_STAGES:
         errors.append(f"New deals must start in an open stage {OPEN_STAGES}, got '{p['stage']}'.")
-    dup = crm.q(
-        "SELECT id FROM deals WHERE lower(contact_email)=lower(?) AND lower(title)=lower(?)",
-        (p["contact_email"], p["title"]),
-    )
+    dup = crm.deal_for_contact(p["contact_email"], p["title"])
     if dup:
-        errors.append(f"Duplicate: deal #{dup[0]['id']} with this title already exists for this contact.")
+        errors.append(f"Duplicate: deal #{dup['id']} with this title already exists for this contact.")
 
 
 def _update_deal_stage(p, crm, today, errors):

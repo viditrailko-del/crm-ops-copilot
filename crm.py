@@ -3,11 +3,15 @@
 Holds the business data (contacts, deals, activities, outbox) plus the
 orchestration bookkeeping (approval queue, audit log). Agents never call the
 write methods here directly - only pipeline.py does, after checks pass.
+
+make_crm() picks the backend: this SQLite demo CRM (default), or Zoho CRM
+(zoho_crm.py) when CRM_BACKEND=zoho. Both expose the same methods.
 """
 from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -111,7 +115,34 @@ def now() -> str:
     return dt.datetime.now().isoformat(timespec="seconds")
 
 
+class CRMBackendError(RuntimeError):
+    """A CRM backend (e.g. Zoho) couldn't be reached or refused a change. Shown to the user as-is."""
+
+
+def load_dotenv(path: str | Path = Path(__file__).parent / ".env") -> None:
+    """Read KEY=VALUE lines from .env into os.environ. Real environment variables win."""
+    p = Path(path)
+    if not p.exists():
+        return
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+def make_crm(path: str | Path | None = None) -> "CRM":
+    """The CRM the app should use: CRM_BACKEND=zoho for Zoho CRM, anything else for the SQLite demo."""
+    load_dotenv()
+    if os.environ.get("CRM_BACKEND", "sqlite").strip().lower() == "zoho":
+        from zoho_crm import ZohoCRM
+        return ZohoCRM() if path is None else ZohoCRM(path)
+    return CRM(path or DB_PATH)
+
+
 class CRM:
+    backend_label = "Demo database (SQLite)"
+
     def __init__(self, path: str | Path = DB_PATH):
         self.path = str(path)
         with self.conn() as c:
@@ -189,6 +220,27 @@ class CRM:
             (email,),
         )
         return c
+
+    def contact_by_name_company(self, name: str, company: str) -> dict | None:
+        """Same person at the same company under another email (possible duplicate)."""
+        rows = self.q(
+            "SELECT id,name,email FROM contacts WHERE lower(name)=lower(?) AND lower(coalesce(company,''))=lower(?)",
+            (name, company),
+        )
+        return rows[0] if rows else None
+
+    def deal_for_contact(self, contact_email: str, title: str) -> dict | None:
+        rows = self.q(
+            "SELECT * FROM deals WHERE lower(contact_email)=lower(?) AND lower(title)=lower(?)",
+            (contact_email, title),
+        )
+        return rows[0] if rows else None
+
+    def deal_id_by_title(self, title: str) -> int:
+        return self.q("SELECT id FROM deals WHERE title=?", (title,))[0]["id"]
+
+    def open_deal_ids(self) -> list[int]:
+        return [d["id"] for d in self.q("SELECT id FROM deals WHERE stage NOT IN ('closed_won','closed_lost') ORDER BY id")]
 
     def table(self, name: str) -> list[dict]:
         assert name in {"contacts", "deals", "activities", "outbox", "approvals", "audit"}

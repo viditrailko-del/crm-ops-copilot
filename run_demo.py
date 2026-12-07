@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import sys
 
-from crm import CRM
+from crm import make_crm
 from llm import GeminiLLM, LiveLLM, MockLLM
 from orchestrator import run_request
 from scenarios import BY_ID, SCENARIOS
@@ -18,7 +18,7 @@ from trace_fmt import fmt_event
 
 def main(argv: list[str]) -> None:
     ids = [a for a in argv if not a.startswith("--")] or [s["id"] for s in SCENARIOS]
-    crm = CRM()
+    crm = make_crm()
     for sid in ids:
         sc = BY_ID[sid]
         crm.reset()

@@ -16,7 +16,7 @@ def next_monday() -> str:
 
 
 def deal_id(title: str):
-    return lambda crm: crm.q("SELECT id FROM deals WHERE title=?", (title,))[0]["id"]
+    return lambda crm: crm.deal_id_by_title(title)
 
 
 def delegate(agent: str, task: str):
@@ -194,8 +194,8 @@ SCENARIOS = [
             ],
             "deals": [
                 [("search_deals", {"query": ""})],
-                lambda crm: [("update_deal_stage", {"deal_id": d["id"], "new_stage": "closed_won"})
-                             for d in crm.q("SELECT id FROM deals WHERE stage NOT IN ('closed_won','closed_lost') ORDER BY id")],
+                lambda crm: [("update_deal_stage", {"deal_id": did, "new_stage": "closed_won"})
+                             for did in crm.open_deal_ids()],
                 SUMMARY,
             ],
         },

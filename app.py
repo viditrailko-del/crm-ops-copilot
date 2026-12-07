@@ -8,7 +8,7 @@ import os
 import streamlit as st
 
 import pipeline
-from crm import CRM
+from crm import CRMBackendError, make_crm
 from llm import (GEMINI_MODEL, MODEL, GeminiLLM, LiveLLM, MockLLM, friendly_error, gemini_available,
                  live_available)
 from orchestrator import run_request
@@ -41,7 +41,11 @@ if DEMO_PASSWORD and not st.session_state.get("authed"):
         st.error("Wrong password.")
     st.stop()
 
-crm = CRM()
+try:
+    crm = make_crm()
+except CRMBackendError as e:  # e.g. CRM_BACKEND=zoho but Zoho settings missing or rejected
+    st.error(f"Couldn't connect to the CRM: {e}")
+    st.stop()
 
 # ------------------------------------------------------------------ sidebar
 with st.sidebar:
@@ -64,11 +68,16 @@ with st.sidebar:
         st.warning(f"Set {key_name} in the environment before starting Streamlit to use this mode.")
     # Custom requests can't be scripted, so they always go to a real AI: Gemini first, else Claude.
     custom_brain = "gemini" if gemini_available() else ("claude" if live_available() else None)
+    st.caption(f"CRM: **{crm.backend_label}**")
     reset_before = st.checkbox("Reset CRM before each run", value=True)
     if st.button("Reset CRM now", use_container_width=True):
-        crm.reset()
-        st.session_state.pop("last", None)
-        st.success("CRM reset to seed data.")
+        try:
+            crm.reset()
+        except CRMBackendError as e:
+            st.error(f"Reset failed: {e}")
+        else:
+            st.session_state.pop("last", None)
+            st.success("CRM reset to seed data.")
 
     st.divider()
     st.subheader("🧑‍⚖️ Human-approval rules")
@@ -125,28 +134,35 @@ if nav == PAGES[0]:
             can_run = False
             st.warning(f"Request is too long ({len(request)} characters, max {MAX_REQUEST_CHARS}).")
     if st.button("Run", type="primary", disabled=not can_run):
-        if reset_before:
-            crm.reset()
-        if live:
-            crm.record_live_run(brain)
         with st.status("Orchestrating…", expanded=True) as status:
-            if brain == "gemini":
-                llm = GeminiLLM(on_wait=lambda msg: status.write(f"⏳ {msg}"))
-            elif brain == "claude":
-                llm = LiveLLM()
-            else:
-                llm = MockLLM(crm, sc["script"], delay=0.35)
             failure = None
             try:
+                if reset_before:
+                    status.write("Resetting CRM to the demo data…")
+                    crm.reset()
+                if live:
+                    crm.record_live_run(brain)
+                if brain == "gemini":
+                    llm = GeminiLLM(on_wait=lambda msg: status.write(f"⏳ {msg}"))
+                elif brain == "claude":
+                    llm = LiveLLM()
+                else:
+                    llm = MockLLM(crm, sc["script"], delay=0.35)
                 ctx, summary = run_request(llm, crm, request, on_event=lambda e: status.write(fmt_event(e)))
+            except CRMBackendError as e:  # the CRM itself failed (e.g. Zoho down or refused a write)
+                failure = e
+                status.update(label="The CRM didn't respond", state="error", expanded=False)
             except Exception as e:  # rate limit, busy model, bad key, network: explain it in plain words
                 failure = e
                 status.update(label="The AI provider didn't respond", state="error", expanded=False)
             else:
                 status.update(label="Done", state="complete", expanded=False)
         if failure is not None:  # shown outside the collapsed status box so it can't be missed
-            st.warning(f"⏳ {friendly_error(failure)}")
-            if sc:
+            if isinstance(failure, CRMBackendError):
+                st.warning(f"⚠️ {failure}")
+            else:
+                st.warning(f"⏳ {friendly_error(failure)}")
+            if sc and not isinstance(failure, CRMBackendError):
                 st.caption("Tip: choose **Mock** under *AI for the demo scenarios* in the sidebar: "
                            "same orchestration and safety checks, instant results.")
             with st.expander("Technical details"):
@@ -207,6 +223,9 @@ if nav == PAGES[1]:
 
 # --------------------------------------------------------------------- data
 if nav == PAGES[2]:
+    if crm.backend_label.startswith("Zoho"):
+        st.caption("Contacts and deals are read live from Zoho CRM (only the demo records this app created). "
+                   "Notes and tasks are written to Zoho too; the list below is this app's copy.")
     t1, t2, t3, t4 = st.tabs(["Contacts", "Deals", "Notes & tasks", "Outbox (simulated)"])
     t1.dataframe(crm.table("contacts"), hide_index=True, use_container_width=True)
     t2.dataframe(crm.table("deals"), hide_index=True, use_container_width=True)

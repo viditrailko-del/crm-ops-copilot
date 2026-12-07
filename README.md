@@ -137,14 +137,54 @@ On screen you can:
 - **Fully traceable.** Every step is logged, so you can always answer "what did the AI do, and why?"
 - **Not tied to one AI provider.** It runs on Google Gemini or Anthropic Claude. An offline mode works with
   no internet at all, so a demo never fails.
-- **Easy to adapt.** The approval thresholds (like the $50,000 limit) are simple settings, and the same
-  design can connect to a real CRM such as HubSpot or Salesforce.
+- **Easy to adapt.** The approval thresholds (like the $50,000 limit) are simple settings.
+- **Works with a real CRM.** It can run on a built-in sample database or on **Zoho CRM**. The safety checks
+  are identical either way, because they sit between the AI and whichever CRM is connected.
+
+---
+
+## Connect to Zoho CRM
+
+By default the app uses a small built-in database. Switch it to your Zoho CRM and every approved change
+lands in Zoho:
+
+| In the app | In Zoho CRM |
+|---|---|
+| Customers | **Contacts**. The company becomes a linked **Account**, and "do not contact" becomes Zoho's *Email Opt Out* |
+| Deals | **Deals**, with the pipeline mapped to Zoho's stages (Qualification → Needs Analysis → Proposal/Price Quote → Negotiation/Review → Closed Won / Closed Lost) |
+| Notes, follow-ups | **Notes** and **Tasks** on the contact |
+| Emails | Still **never sent**. Approved emails go to the on-screen outbox only |
+
+**It only touches its own records.** The app keeps a list of the records it created and never reads or
+changes anything else in your Zoho account. "Reset CRM" deletes only those demo records (they go to
+Zoho's recycle bin) and loads the sample customers again.
+
+**Setup (about 5 minutes):**
+
+1. Open the Zoho API Console for your data centre (India: https://api-console.zoho.in) and choose
+   **Add Client → Self Client**. Copy the **Client ID** and **Client Secret** into `.env`, using
+   `.env.example` as the template.
+2. In the Self Client, open **Generate Code** and fill it in:
+   - **Scope:** `ZohoCRM.modules.ALL,ZohoCRM.coql.READ`
+   - **Time duration:** 10 minutes
+   - **Description:** anything
+   Then click **Create** and copy the code.
+3. Run `python zoho_setup.py <the code>`. It saves a long-lived token to `.env` and checks the connection.
+4. Set `CRM_BACKEND=zoho` in `.env` and start the app. The sidebar shows **CRM: Zoho CRM (live)**.
+
+Keep the public Render deployment on the built-in database, so visitors can't change your real CRM.
+
+<sub>Technical notes: reads use Zoho's COQL query API rather than its search API, because the search index
+lags new records by a minute or more, which would let duplicates slip past the duplicate check. Agents see
+short ids (deal #3) that the app maps to Zoho's 19-digit ids. Zoho requires a closing date on deals, so new
+deals get one 30 days out.</sub>
 
 ---
 
 ## What's simplified in this demo
 
-- The CRM is a small sample database with made-up customers, not a real system.
+- By default the CRM is a small sample database with made-up customers. It can be switched to Zoho CRM
+  (see above), still seeded with the same made-up customers.
 - Emails are never actually sent. Approved emails go to an on-screen outbox.
 - It is built for one team. Logins, user roles and permissions per person would be added for real use.
 - The manipulation scanner catches common attack wording. The real protection is the permission and
@@ -154,4 +194,5 @@ On screen you can:
 
 <sub>For developers: Python, Streamlit, Google Gemini / Anthropic Claude, SQLite. Run locally with
 `pip install -r requirements.txt` then `streamlit run app.py`. Set `GEMINI_API_KEY` for real AI, or use
-the offline mode. Tests: `pytest tests`.</sub>
+the offline mode. Set `CRM_BACKEND=zoho` for Zoho CRM (`zoho_crm.py`). Tests: `pytest tests`. The Zoho backend
+is tested against an in-memory fake Zoho, so no account is needed.</sub>
